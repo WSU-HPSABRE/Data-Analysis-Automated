@@ -122,26 +122,41 @@ def truncated_svd_rank_k(H: np.ndarray, k: int):
 # ----------------------------------------------------
 # SVD-based denoising using Hankel matrix
 # ----------------------------------------------------
-def denoise_fid(fid_segment, L=500, k=4, n_iter=5):
+def denoise_fid(fid_segment, L=500, k=4, n_iter=5, first_svd=None):
     """
     Denoise a complex FID segment using iterative SVD Hankel denoising.
     Returns a denoised segment of length 2*L - 1.
+
+    first_svd, if given, is a (Uk_max, sk_max, Vhk_max) triplet from a
+    truncated SVD of THIS SAME Hankel matrix computed at some k_max >= k.
+    When present, the first Cadzow iteration reuses it (sliced down to k)
+    instead of recomputing svds from scratch. This is exact, not an
+    approximation: ordered SVD is nested, so the top-k triplet of a rank-k_max
+    decomposition is identical to a fresh rank-k decomposition. Iterations 2+
+    are untouched -- the Hankel matrix genuinely changes each iteration.
     """
     # Build Hankel as a stride-based view and keep Fortran order for LAPACK
     H_d = np.asfortranarray(hankel_view(fid_segment, L))
 
-    for _ in range(n_iter):
+    for it in range(n_iter):
         # Fastest LAPACK path; avoid extra checks/copies
         t_s = perf_counter()
         # SVD call
-        # === rank-k SVD only (huge speedup when k << L) ===
-        try:
-            Uk, sk, Vhk = truncated_svd_rank_k(H_d, k)
-        except Exception:
-            # robust fallback (rare): use full SVD if svds doesn’t converge
-            U, s, Vh = svd(H_d, full_matrices=False, lapack_driver='gesdd',
-                        overwrite_a=True, check_finite=False)
-            Uk, sk, Vhk = U[:, :k], s[:k], Vh[:k, :]
+        if it == 0 and first_svd is not None:
+            Uk_max, sk_max, Vhk_max = first_svd
+            # .copy() required: Vhk is scaled in-place below, and a bare
+            # slice would corrupt the cached decomposition for the next
+            # (smaller) k retry.
+            Uk, sk, Vhk = Uk_max[:, :k], sk_max[:k], Vhk_max[:k, :].copy()
+        else:
+            # === rank-k SVD only (huge speedup when k << L) ===
+            try:
+                Uk, sk, Vhk = truncated_svd_rank_k(H_d, k)
+            except Exception:
+                # robust fallback (rare): use full SVD if svds doesn’t converge
+                U, s, Vh = svd(H_d, full_matrices=False, lapack_driver='gesdd',
+                            overwrite_a=True, check_finite=False)
+                Uk, sk, Vhk = U[:, :k], s[:k], Vh[:k, :]
 
         # Scale rows of Vh by singular values in-place, then one GEMM
         Vhk *= sk[:, None]
@@ -164,6 +179,53 @@ def denoise_fid(fid_segment, L=500, k=4, n_iter=5):
     first_col = H_d[:, 0]
     last_row  = H_d[1:, -1]
     return np.concatenate([first_col, last_row])
+
+# ----------------------------------------------------
+# Shared k-retry search (used by both process_single_folder and
+# process_multiple_folders). Builds the Hankel matrix and its top-initial_k
+# SVD ONCE, then retries denoise_fid at decreasing k by slicing that cached
+# decomposition instead of recomputing svds from scratch each time.
+# ----------------------------------------------------
+def denoise_with_k_search(fid_segment, L, initial_k, n_iter, dt, T2_apod,
+                           phase_corr_angle, allowed_ppms, ppm_threshold,
+                           target_length=None, log_prefix=""):
+    """
+    Try denoise_fid at k = initial_k, initial_k-1, ..., 1 until
+    check_fft_validity passes. Returns (denoised_segment, optimal_k).
+
+    target_length=None preserves check_fft_validity's own default instead of
+    forwarding one explicitly, matching process_single_folder's original call
+    (process_multiple_folders passes target_length explicitly, as before).
+    """
+    H_d = np.asfortranarray(hankel_view(fid_segment, L))
+    Uk_max, sk_max, Vhk_max = truncated_svd_rank_k(H_d, initial_k)
+
+    k = initial_k
+    optimal_k = k
+    denoised_segment = None
+    while k >= 1:
+        print(f"{log_prefix}Trying denoising with k = {k} ...")
+        denoised_segment = denoise_fid(fid_segment, L=L, k=k, n_iter=n_iter,
+                                        first_svd=(Uk_max, sk_max, Vhk_max))
+        if target_length is not None:
+            valid = check_fft_validity(denoised_segment, dt, T2_apod, phase_corr_angle,
+                                        allowed_ppms, ppm_threshold, target_length=target_length)
+        else:
+            valid = check_fft_validity(denoised_segment, dt, T2_apod, phase_corr_angle,
+                                        allowed_ppms, ppm_threshold)
+        if valid:
+            print(f"{log_prefix}FFT quality check passed with k = {k}.")
+            optimal_k = k
+            break
+        else:
+            print(f"{log_prefix}FFT quality check failed with k = {k}. Reducing k...")
+            k -= 1
+            if k < 1:
+                print(f"{log_prefix}Warning: k reached below 1. Proceeding with the current result.")
+                optimal_k = k
+                break
+    print(f"{log_prefix}Optimal k determined as {optimal_k}.")
+    return denoised_segment, optimal_k
 
 # ----------------------------------------------------
 # Zero-filling + apodization (legacy) and new cached helpers
@@ -464,24 +526,12 @@ def process_single_folder(
     # 1) Denoise with k loop + FFT quality check
     n_denoise = 2 * L - 1
     fid_segment = fid_full[:n_denoise]
-    k = initial_k
-    optimal_k = k
-    while k >= 1:
-        print(f"Folder {folder}: Trying denoising with k = {k} ...")
-        denoised_segment = denoise_fid(fid_segment, L=L, k=k, n_iter=n_iter)
-        if check_fft_validity(denoised_segment, dt, T2_apod, phase_corr_angle,
-                              allowed_ppms, ppm_threshold):
-            print(f"Folder {folder}: FFT quality check passed with k = {k}.")
-            optimal_k = k
-            break
-        else:
-            print(f"Folder {folder}: FFT quality check failed with k = {k}. Reducing k...")
-            k -= 1
-            if k < 1:
-                print(f"Folder {folder}: Warning: k reached below 1. Proceeding with the current result.")
-                optimal_k = k
-                break
-    print(f"Folder {folder}: Optimal k determined as {optimal_k}.")
+    denoised_segment, optimal_k = denoise_with_k_search(
+        fid_segment, L=L, initial_k=initial_k, n_iter=n_iter,
+        dt=dt, T2_apod=T2_apod, phase_corr_angle=phase_corr_angle,
+        allowed_ppms=allowed_ppms, ppm_threshold=ppm_threshold,
+        log_prefix=f"Folder {folder}: "
+    )
 
     # 2) Zero-fill, apodize, phase-correct (cached apodization)
     new_time, apod = make_apodization(target_length, dt, T2_apod)
@@ -672,24 +722,12 @@ def process_multiple_folders(base_path, start_folder=1, end_folder=200,
         fid_segment = fid_full[:n_denoise]
 
         # --- Denoise with quality check ---
-        k = current_initial_k
-        optimal_k = k
-        while k >= 1:
-            print(f"Folder {folder}: Trying denoising with k = {k} ...")
-            denoised_segment = denoise_fid(fid_segment, L=L, k=k, n_iter=n_iter)
-            if check_fft_validity(denoised_segment, dt, T2_apod, phase_corr_angle,
-                                  allowed_ppms, ppm_threshold, target_length=target_length):
-                print(f"Folder {folder}: FFT quality check passed with k = {k}.")
-                optimal_k = k
-                break
-            else:
-                print(f"Folder {folder}: FFT quality check failed with k = {k}. Reducing k...")
-                k -= 1
-                if k < 1:
-                    print(f"Folder {folder}: Warning: k below 1. Proceeding with current result.")
-                    optimal_k = k
-                    break
-        print(f"Folder {folder}: Optimal k determined as {optimal_k}.")
+        denoised_segment, optimal_k = denoise_with_k_search(
+            fid_segment, L=L, initial_k=current_initial_k, n_iter=n_iter,
+            dt=dt, T2_apod=T2_apod, phase_corr_angle=phase_corr_angle,
+            allowed_ppms=allowed_ppms, ppm_threshold=ppm_threshold,
+            target_length=target_length, log_prefix=f"Folder {folder}: "
+        )
 
         # --- Zero-fill, apodize, phase-correct ---
         noisy_processed, new_time = zero_fill_and_apodize(fid_full, target_length, dt, T2_apod)
